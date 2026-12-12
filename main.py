@@ -156,44 +156,108 @@ async def rules(update, ctx):
 
 
 # ---------- race leaderboard image ----------
-def font(size, bold=False):
-    name = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
-    for p in (name, f"/usr/share/fonts/truetype/dejavu/{name}",
-              f"/Library/Fonts/{name}", "C:/Windows/Fonts/arial.ttf"):
-        try:
-            return ImageFont.truetype(p, size)
-        except OSError:
-            pass
-    return ImageFont.load_default()
+FONT_DIRS = ["", "/usr/share/fonts/truetype/dejavu/", "/usr/share/fonts/dejavu/",
+             "/Library/Fonts/", "C:/Windows/Fonts/"]
 
 
-def render_race(rows, me, me_rank, left):
-    W, row_h = 1000, 78
-    H = 150 + row_h * max(len(rows), 1) + 110
-    img = Image.new("RGB", (W, H), (8, 8, 10))
+def get_font(size, bold=False):
+    names = ["DejaVuSans-Bold.ttf", "arialbd.ttf"] if bold else ["DejaVuSans.ttf", "arial.ttf"]
+    for folder in FONT_DIRS:
+        for n in names:
+            try:
+                return ImageFont.truetype(folder + n, size), False
+            except OSError:
+                pass
+    try:  # Pillow >= 10.1 ships a scalable built-in font; fake bold with a stroke
+        return ImageFont.load_default(size=size), bold
+    except TypeError:
+        return ImageFont.load_default(), False
+
+
+def txt(d, xy, s, size, fill, bold=False, anchor="la"):
+    f, fake = get_font(size, bold)
+    w = (1 if size < 40 else 2) if fake else 0
+    d.text(xy, s, font=f, fill=fill, anchor=anchor, stroke_width=w, stroke_fill=fill)
+
+
+def paste_circle(img, im, x, y, size):
+    im = im.resize((size, size))
+    mask = Image.new("L", (size * 4, size * 4), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, size * 4 - 1, size * 4 - 1), fill=255)
+    img.paste(im, (x, y), mask.resize((size, size), Image.LANCZOS))
+
+
+COLORS = [(231, 76, 60), (52, 152, 219), (155, 89, 182), (26, 188, 156),
+          (230, 126, 34), (46, 204, 113), (241, 196, 15), (233, 30, 99)]
+
+
+def avatar(img, d, av, row, x, y, size):
+    if av is not None:
+        paste_circle(img, av, x, y, size)
+        return
+    d.ellipse((x, y, x + size, y + size), fill=COLORS[row["uid"] % len(COLORS)])
+    ch = row["name"].lstrip("@")[:1].upper() or "?"
+    txt(d, (x + size // 2, y + size // 2), ch, size // 2, "white", True, "mm")
+
+
+async def fetch_avatar(bot, uid):
+    try:
+        ph = await bot.get_user_profile_photos(uid, limit=1)
+        if ph.total_count:
+            f = await bot.get_file(ph.photos[0][0].file_id)
+            data = await f.download_as_bytearray()
+            return Image.open(io.BytesIO(bytes(data))).convert("RGB")
+    except Exception:
+        pass
+    return None
+
+
+def render_race(rows, me, me_rank, left, avs):
+    W, ROW, STEP = 1000, 88, 100
+    H = 164 + STEP * len(rows) + 130
+    img = Image.new("RGB", (W, H))
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle((24, 24, W - 24, 130), 28, fill=(27, 32, 44))
-    d.text((48, 40), RACE_NAME, font=font(36, True), fill="white")
-    d.text((48, 90), f"LIVE · {left}", font=font(18), fill=(150, 156, 170))
-    medal = [(255, 205, 70), (200, 205, 220), (230, 150, 80)]
-    y = 155
+    for y in range(H):  # dark gradient background
+        t = y / H
+        d.line((0, y, W, y), fill=(int(10 + 16 * t), int(12 + 6 * t), int(26 + 26 * t)))
+
+    # header
+    d.rounded_rectangle((30, 24, 970, 140), 28, fill=(28, 32, 54), outline=(70, 78, 120), width=2)
+    txt(d, (58, 36), RACE_NAME, 46, "white", True)
+    d.ellipse((60, 103, 74, 117), fill=(80, 220, 130))
+    txt(d, (88, 98), f"LIVE  ·  {left}", 22, (175, 182, 205))
+
+    top = max([r["rmsgs"] for r in rows] + [1])
+    acc = [(255, 205, 70), (205, 212, 230), (235, 150, 90)]
+    bg = [(54, 46, 24), (42, 44, 58), (54, 40, 30)]
+    y = 164
     for i, r in enumerate(rows):
-        top3 = i < 3
-        d.rounded_rectangle((40, y, W - 40, y + 72), 18,
-                            fill=(40, 38, 28) if top3 else (32, 36, 48))
-        d.text((58, y + 22), f"#{i + 1}", font=font(24, True),
-               fill=medal[i] if top3 else (225, 228, 240))
-        d.text((130, y + 12), r["name"][:26], font=font(23, True), fill="white")
-        d.text((130, y + 44), f"inv {r['invites']}", font=font(16),
-               fill=(150, 156, 170))
-        d.text((820, y + 20), str(r["rmsgs"]), font=font(26, True),
-               fill=(110, 220, 160))
-        y += row_h
-    y += 8
-    d.rounded_rectangle((40, y, W - 40, y + 76), 18, fill=(48, 38, 76))
-    d.text((60, y + 24),
-           f"YOU #{me_rank}  {me['rmsgs']} msgs  ·  inv {me['invites']}  ·  "
-           f"streak {me['streak']}d", font=font(22, True), fill="white")
+        t3 = i < 3
+        d.rounded_rectangle((40, y, 960, y + ROW), 22,
+                            fill=bg[i] if t3 else (30, 34, 54),
+                            outline=acc[i] if t3 else (48, 54, 80), width=2)
+        d.ellipse((64, y + 20, 112, y + 68), fill=acc[i] if t3 else (48, 54, 80))
+        txt(d, (88, y + 44), str(i + 1), 26, (20, 20, 20) if t3 else (225, 228, 240), True, "mm")
+        avatar(img, d, avs.get(r["uid"]), r, 128, y + 14, 60)
+        txt(d, (206, y + 12), r["name"][:22], 30, "white", True)
+        txt(d, (206, y + 50), f"invites {r['invites']}", 19, (150, 158, 182))
+        bar = 560 * r["rmsgs"] // top
+        d.rounded_rectangle((206, y + 76, 766, y + 80), 2, fill=(46, 52, 78))
+        d.rounded_rectangle((206, y + 76, 206 + max(bar, 6), y + 80), 2,
+                            fill=acc[i] if t3 else (110, 150, 235))
+        d.rounded_rectangle((790, y + 22, 936, y + 66), 22, fill=(20, 62, 48), outline=(70, 170, 120), width=2)
+        txt(d, (863, y + 44), str(r["rmsgs"]), 28, (120, 240, 175), True, "mm")
+        y += STEP
+
+    # YOU row
+    y += 6
+    d.rounded_rectangle((40, y, 960, y + 96), 24, fill=(56, 40, 104), outline=(140, 110, 230), width=2)
+    avatar(img, d, avs.get(me["uid"]), me, 62, y + 18, 60)
+    txt(d, (140, y + 14), f"YOU  #{me_rank}", 30, "white", True)
+    txt(d, (140, y + 56), f"inv {me['invites']}   ·   streak {me['streak']}d", 21, (200, 190, 240))
+    d.rounded_rectangle((760, y + 26, 936, y + 70), 22, fill=(36, 26, 70), outline=(140, 110, 230), width=2)
+    txt(d, (848, y + 48), f"{me['rmsgs']} msgs", 24, "white", True, "mm")
+
     buf = io.BytesIO()
     img.save(buf, "PNG")
     buf.seek(0)
@@ -212,7 +276,10 @@ async def race(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                       (chat, me["rmsgs"])).fetchone()["c"] + 1
     s = ends - int(time.time())
     left = f"{s // 86400}d {s % 86400 // 3600}h left"
-    await update.message.reply_photo(render_race(rows, me, rank, left))
+    uids = list({r["uid"] for r in rows} | {me["uid"]})
+    imgs = await asyncio.gather(*[fetch_avatar(ctx.bot, u) for u in uids])
+    await update.message.reply_photo(
+        render_race(rows, me, rank, left, dict(zip(uids, imgs))))
 
 
 async def startrace(update, ctx):
