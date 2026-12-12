@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS users(
   PRIMARY KEY(chat, uid));
 CREATE TABLE IF NOT EXISTS links(link TEXT PRIMARY KEY, chat INT, uid INT);
 CREATE TABLE IF NOT EXISTS races(chat INT PRIMARY KEY, ends INT);
+CREATE TABLE IF NOT EXISTS race_ban(chat INT, uid INT, PRIMARY KEY(chat, uid));
 """)
 
 
@@ -70,7 +71,9 @@ async def on_msg(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     streak = row["streak"]
     if row["last_day"] != today:
         streak = streak + 1 if row["last_day"] == today - 1 else 1
-    inc_race = 1 if race_end(chat) else 0
+    banned = db.execute("SELECT 1 FROM race_ban WHERE chat=? AND uid=?",
+                        (chat, u.id)).fetchone()
+    inc_race = 1 if race_end(chat) and not banned else 0
     db.execute("""UPDATE users SET msgs=msgs+1, rmsgs=rmsgs+?, streak=?,
                   last_day=? WHERE chat=? AND uid=?""",
                (inc_race, streak, today, chat, u.id))
@@ -271,9 +274,11 @@ async def race(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not ends:
         return await update.message.reply_text("No race is running right now.")
     rows = db.execute("""SELECT * FROM users WHERE chat=? AND rmsgs>0
-                         ORDER BY rmsgs DESC LIMIT 9""", (chat,)).fetchall()
-    rank = db.execute("SELECT COUNT(*) c FROM users WHERE chat=? AND rmsgs>?",
-                      (chat, me["rmsgs"])).fetchone()["c"] + 1
+                         AND uid NOT IN (SELECT uid FROM race_ban WHERE chat=?)
+                         ORDER BY rmsgs DESC LIMIT 9""", (chat, chat)).fetchall()
+    rank = db.execute("""SELECT COUNT(*) c FROM users WHERE chat=? AND rmsgs>?
+                         AND uid NOT IN (SELECT uid FROM race_ban WHERE chat=?)""",
+                      (chat, me["rmsgs"], chat)).fetchone()["c"] + 1
     s = ends - int(time.time())
     left = f"{s // 86400}d {s % 86400 // 3600}h left"
     uids = list({r["uid"] for r in rows} | {me["uid"]})
@@ -292,6 +297,45 @@ async def startrace(update, ctx):
                (chat, int(time.time()) + days * 86400))
     db.commit()
     await update.message.reply_text(f"Race started for {days} days. /race to view.")
+
+
+async def endrace(update, ctx):
+    if not await is_admin(update, ctx):
+        return
+    chat = update.effective_chat.id
+    if not race_end(chat):
+        return await update.message.reply_text("No race is running.")
+    rows = db.execute("""SELECT name,rmsgs FROM users WHERE chat=? AND rmsgs>0
+                         AND uid NOT IN (SELECT uid FROM race_ban WHERE chat=?)
+                         ORDER BY rmsgs DESC LIMIT 3""", (chat, chat)).fetchall()
+    db.execute("DELETE FROM races WHERE chat=?", (chat,))
+    db.commit()
+    medals = ["1st", "2nd", "3rd"]
+    text = "Race ended!\n" + "\n".join(
+        f"{medals[i]}: {r['name']} - {r['rmsgs']}" for i, r in enumerate(rows))
+    await update.message.reply_text(text)
+
+
+async def raceban(update, ctx):
+    if not await is_admin(update, ctx):
+        return
+    t = await target(update)
+    if t:
+        db.execute("INSERT OR IGNORE INTO race_ban VALUES(?,?)",
+                   (update.effective_chat.id, t.id))
+        db.commit()
+        await update.message.reply_text(f"{t.first_name} removed from the race.")
+
+
+async def raceunban(update, ctx):
+    if not await is_admin(update, ctx):
+        return
+    t = await target(update)
+    if t:
+        db.execute("DELETE FROM race_ban WHERE chat=? AND uid=?",
+                   (update.effective_chat.id, t.id))
+        db.commit()
+        await update.message.reply_text(f"{t.first_name} can join the race again.")
 
 
 # ---------- moderation ----------
@@ -372,7 +416,8 @@ def main():
     for name, fn in [("d", daily), ("w", weekly), ("bal", bal),
                      ("mystats", mystats), ("mylink", mylink),
                      ("invites", invites), ("rules", rules), ("race", race),
-                     ("startrace", startrace), ("warn", warn), ("mute", mute),
+                     ("startrace", startrace), ("endrace", endrace),
+                     ("raceban", raceban), ("raceunban", raceunban), ("warn", warn), ("mute", mute),
                      ("ban", ban), ("report", report), ("topspam", topspam)]:
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(ChatMemberHandler(on_member, ChatMemberHandler.CHAT_MEMBER))
